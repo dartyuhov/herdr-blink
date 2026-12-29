@@ -96,33 +96,19 @@ pub struct Graphics {
 }
 
 impl Graphics {
-    /// Returns `None` (fallback glyphs) when graphics are disabled, the cell
-    /// pixel size is unknown, or no logo assets are installed. Only stats
-    /// the assets; decoding happens on the first draw, after text is up.
-    pub fn init() -> Option<Graphics> {
+    /// Returns `None` (fallback glyphs) when graphics are disabled, no logo
+    /// assets are installed, or the cell pixel size is unknown and `probe`
+    /// finds no graphics support. Only stats the assets; decoding happens on
+    /// the first draw, after text is up.
+    ///
+    /// `probe` runs only when herdr and the pty report no cell size; it
+    /// returns a cell size to rasterize at when the terminal answers the
+    /// Kitty graphics query (see [`query`]).
+    pub fn init(probe: impl FnOnce() -> Option<(u32, u32)>) -> Option<Graphics> {
         if std::env::var_os("BLINK_NO_GRAPHICS").is_some_and(|v| !v.is_empty()) {
             return None;
         }
-        let (cell_w, cell_h) = cell_size()?;
-        let dir = logo_dir();
-        let available: HashSet<Harness> = [
-            Harness::Claude,
-            Harness::Codex,
-            Harness::OpenCode,
-            Harness::Pi,
-            Harness::Copilot,
-        ]
-        .into_iter()
-        .filter(|h| {
-            h.logo_name()
-                .is_some_and(|n| dir.join(format!("{n}.png")).is_file())
-        })
-        .collect();
-        (!available.is_empty()).then(|| Graphics {
-            logos: Logos::new(dir, cell_w, cell_h),
-            available,
-            uploaded: Vec::new(),
-        })
+        build(logo_dir(), cell_size, probe)
     }
 
     /// Harnesses drawn as images rather than fallback glyphs.
@@ -163,6 +149,153 @@ impl Graphics {
             let _ = out.flush();
         }
     }
+}
+
+fn build(
+    dir: PathBuf,
+    cell_size: impl FnOnce() -> Option<(u32, u32)>,
+    probe: impl FnOnce() -> Option<(u32, u32)>,
+) -> Option<Graphics> {
+    let available: HashSet<Harness> = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::OpenCode,
+        Harness::Pi,
+        Harness::Copilot,
+    ]
+    .into_iter()
+    .filter(|h| {
+        h.logo_name()
+            .is_some_and(|n| dir.join(format!("{n}.png")).is_file())
+    })
+    .collect();
+    if available.is_empty() {
+        return None;
+    }
+    let (cell_w, cell_h) = cell_size().or_else(probe)?;
+    Some(Graphics {
+        logos: Logos::new(dir, cell_w, cell_h),
+        available,
+        uploaded: Vec::new(),
+    })
+}
+
+/// Cell size to rasterize at when the terminal supports graphics but
+/// reports no pixel size. Placements are sized in cells (`c`/`r`), so the
+/// terminal scales the strips to the real cells; this only sets resolution.
+pub const NOMINAL_CELL: (u32, u32) = (20, 40);
+
+/// Kitty graphics support query (`a=q`, answered with `OK` when supported),
+/// then the cell size in pixels (`CSI 16 t`), then primary device attributes
+/// (`CSI c`). Every terminal answers DA1, so its reply ends the exchange;
+/// a terminal without graphics support answers DA1 alone.
+pub const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+
+/// The terminal's answers to [`QUERY`], separated from keys typed meanwhile.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub kitty: bool,
+    pub cell: Option<(u32, u32)>,
+    /// Plain key bytes that arrived among the answers. Escape sequences that
+    /// are not answers are dropped rather than replayed.
+    pub keys: Vec<u8>,
+    /// The DA1 answer arrived.
+    pub done: bool,
+}
+
+impl Reply {
+    /// Cell size to rasterize at, or `None` without graphics support.
+    pub fn cell_size(&self) -> Option<(u32, u32)> {
+        self.kitty.then(|| self.cell.unwrap_or(NOMINAL_CELL))
+    }
+}
+
+/// Splits `buf` into answers to [`QUERY`] and typed keys. Parsing stops at
+/// the DA1 answer; an unterminated sequence at the end waits for more bytes.
+pub fn parse_reply(buf: &[u8]) -> Reply {
+    let mut reply = Reply::default();
+    let mut i = 0;
+    while i < buf.len() {
+        let rest = &buf[i..];
+        if rest.starts_with(b"\x1b_") {
+            let Some(end) = find(rest, b"\x1b\\") else {
+                break;
+            };
+            if &rest[2..end] == b"Gi=31;OK" {
+                reply.kitty = true;
+            }
+            i += end + 2;
+        } else if rest.starts_with(b"\x1b[") {
+            let Some(len) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                break;
+            };
+            let params = &rest[2..2 + len];
+            match rest[2 + len] {
+                b'c' if params.first() == Some(&b'?') => {
+                    reply.done = true;
+                    return reply;
+                }
+                b't' => {
+                    let nums: Vec<u32> = std::str::from_utf8(params)
+                        .unwrap_or_default()
+                        .split(';')
+                        .filter_map(|n| n.parse().ok())
+                        .collect();
+                    if let [6, h, w] = nums[..]
+                        && w > 0
+                        && h > 0
+                    {
+                        reply.cell = Some((w, h));
+                    }
+                }
+                _ => {}
+            }
+            i += 3 + len;
+        } else if rest[0] == 0x1b {
+            // A lone Esc may still begin an answer; wait for the next byte.
+            if rest.len() == 1 {
+                break;
+            }
+            i += 1;
+        } else {
+            reply.keys.push(rest[0]);
+            i += 1;
+        }
+    }
+    reply
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Writes [`QUERY`] and reads the answers one byte at a time until DA1 or
+/// `timeout`, so nothing typed after the answers is consumed. `read_byte`
+/// waits at most the given duration and returns `None` when nothing came.
+pub fn query(
+    out: &mut impl Write,
+    mut read_byte: impl FnMut(std::time::Duration) -> Option<u8>,
+    timeout: std::time::Duration,
+) -> Reply {
+    if out.write_all(QUERY).and_then(|()| out.flush()).is_err() {
+        return Reply::default();
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buf = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Some(byte) = read_byte(left) else {
+            break;
+        };
+        buf.push(byte);
+        if byte == b'c' && parse_reply(&buf).done {
+            break;
+        }
+    }
+    parse_reply(&buf)
 }
 
 /// Slots grouped by column `x`, left to right.
@@ -311,5 +444,140 @@ mod tests {
         assert_eq!(out.matches("a=d").count(), 3, "old strips are deleted");
         assert_eq!(out.matches("a=T").count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn logo_dir_with_claude(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blink-logos-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("claude.png")).unwrap();
+        let mut encoder = png::Encoder::new(file, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255; 4 * 4 * 4]).unwrap();
+        writer.finish().unwrap();
+        dir
+    }
+
+    /// A terminal that answers from `input`, one byte per read.
+    fn terminal(input: &[u8]) -> impl FnMut(std::time::Duration) -> Option<u8> + '_ {
+        let mut bytes = input.iter().copied();
+        move |_| bytes.next()
+    }
+
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+    const SUPPORTED: &[u8] = b"\x1b_Gi=31;OK\x1b\\\x1b[6;35;17t\x1b[?62;22c";
+    const UNSUPPORTED: &[u8] = b"\x1b[?62;22c";
+
+    /// Runs `init`'s path with no cell size from herdr or the pty, the
+    /// terminal answering `answers`, then draws one logo.
+    fn draw_without_cell_size(tag: &str, answers: &[u8]) -> (bool, String) {
+        let dir = logo_dir_with_claude(tag);
+        let mut out = Vec::new();
+        let graphics = build(
+            dir.clone(),
+            || None,
+            || query(&mut out, terminal(answers), TIMEOUT).cell_size(),
+        );
+        let drawn = graphics.is_some();
+        if let Some(mut g) = graphics {
+            g.draw(&mut out, &[slot(1, 0)]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        (drawn, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[test]
+    fn unknown_cell_size_with_graphics_support_transmits_logos() {
+        let (drawn, out) = draw_without_cell_size("supported", SUPPORTED);
+        assert!(drawn);
+        assert!(out.starts_with(std::str::from_utf8(QUERY).unwrap()));
+        assert_eq!(out.matches("\x1b_Ga=T,f=32,").count(), 1);
+        // Rasterized at the size the terminal reported: 2 cells x 1 row.
+        assert!(out.contains(&format!("s={},v=35,", 17 * LOGO_COLS)));
+    }
+
+    #[test]
+    fn unknown_cell_size_without_graphics_support_transmits_nothing() {
+        let (drawn, out) = draw_without_cell_size("unsupported", UNSUPPORTED);
+        assert!(!drawn);
+        assert_eq!(out.as_bytes(), QUERY, "only the query, no image data");
+        let (drawn, out) = draw_without_cell_size("silent", b"");
+        assert!(!drawn, "no answer within the timeout");
+        assert!(!out.contains("a=T"));
+    }
+
+    #[test]
+    fn support_without_pixel_size_uses_nominal_cells() {
+        let reply = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[6;0;0t\x1b[?62c");
+        assert_eq!(reply.cell_size(), Some(NOMINAL_CELL));
+        let reply = parse_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62c");
+        assert_eq!(reply.cell_size(), Some(NOMINAL_CELL));
+        let reply = parse_reply(b"\x1b_Gi=31;ENOENT:x\x1b\\\x1b[?62c");
+        assert_eq!(reply.cell_size(), None);
+    }
+
+    #[test]
+    fn typed_keys_are_kept_apart_from_answers() {
+        let reply = parse_reply(b"ab\x1b_Gi=31;OK\x1b\\c\x1b[A\x1b[6;35;17td\x1b[?62;22c");
+        assert_eq!(
+            reply,
+            Reply {
+                kitty: true,
+                cell: Some((17, 35)),
+                keys: b"abcd".to_vec(),
+                done: true,
+            }
+        );
+    }
+
+    #[test]
+    fn query_stops_reading_at_the_da1_answer() {
+        let input = [SUPPORTED, b"jk"].concat();
+        let mut read = 0;
+        let mut bytes = input.iter().copied();
+        let reply = query(
+            &mut Vec::new(),
+            |_| {
+                read += 1;
+                bytes.next()
+            },
+            TIMEOUT,
+        );
+        assert!(reply.done && reply.kitty);
+        assert!(reply.keys.is_empty());
+        assert_eq!(read, SUPPORTED.len(), "keys after the answers stay unread");
+    }
+
+    #[test]
+    fn known_cell_size_skips_the_query() {
+        let dir = logo_dir_with_claude("known");
+        let mut probed = false;
+        let graphics = build(
+            dir.clone(),
+            || Some((10, 20)),
+            || {
+                probed = true;
+                None
+            },
+        );
+        assert!(graphics.is_some());
+        assert!(!probed);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_logos_skip_the_query() {
+        let mut probed = false;
+        let graphics = build(
+            PathBuf::from("/nonexistent"),
+            || None,
+            || {
+                probed = true;
+                Some((10, 20))
+            },
+        );
+        assert!(graphics.is_none());
+        assert!(!probed);
     }
 }

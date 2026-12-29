@@ -7,6 +7,7 @@ mod model;
 mod raster;
 mod search;
 mod state;
+mod tty;
 mod ui;
 mod view;
 
@@ -20,8 +21,8 @@ use std::{
 
 use crossterm::{
     event::{
-        self, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -34,6 +35,9 @@ use view::{Target, View};
 const PLUGIN_ID: &str = "dartyuhov.blink";
 const PICKER_ENTRYPOINT: &str = "picker";
 const TICK: Duration = Duration::from_millis(80);
+/// Upper bound for the terminal's answers to the graphics query. herdr
+/// answers locally, well within this.
+const QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn main() -> ExitCode {
     let result = match env::args().nth(1).as_deref() {
@@ -155,8 +159,15 @@ fn run_ui() -> Result<(), String> {
     );
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(|e| e.to_string())?;
 
-    let mut graphics = graphics::Graphics::init();
-    let result = ui_loop(&mut terminal, &mut app, &snapshot, &mut graphics);
+    // Without a known cell size (herdr popups), ask the terminal itself.
+    // This runs before the event loop, so its answers never reach crossterm.
+    let mut typed = Vec::new();
+    let mut graphics = graphics::Graphics::init(|| {
+        let reply = graphics::query(terminal.backend_mut(), tty::read_byte, QUERY_TIMEOUT);
+        typed = keys_from_bytes(&reply.keys);
+        reply.cell_size()
+    });
+    let result = ui_loop(&mut terminal, &mut app, &snapshot, &mut graphics, typed);
 
     if let Some(g) = graphics.as_mut() {
         g.clear(terminal.backend_mut());
@@ -198,6 +209,7 @@ fn ui_loop(
     app: &mut App,
     snapshot: &serde_json::Value,
     graphics: &mut Option<graphics::Graphics>,
+    typed: Vec<KeyEvent>,
 ) -> Result<Option<Target>, String> {
     let mut ui = ui::UiState::default();
     if let Some(g) = graphics.as_ref() {
@@ -208,6 +220,14 @@ fn ui_loop(
         .map_err(|e| e.to_string())?;
     // Housekeeping waits until the first frame is on screen.
     prune_state(snapshot);
+    // Keys typed while the graphics query was answered.
+    for key in typed {
+        match app.handle_key(key) {
+            Action::Quit => return Ok(None),
+            Action::Jump(target) => return Ok(Some(target)),
+            Action::None => {}
+        }
+    }
 
     let mut last_slots = Vec::new();
     let mut last_tick = Instant::now();
@@ -239,8 +259,9 @@ fn ui_loop(
                     // Placement depends on geometry; force a re-upload. The
                     // cell size may only become known after herdr's first
                     // resize, so retry graphics if they were unavailable.
+                    // No query here: crossterm owns the input by now.
                     if graphics.is_none() {
-                        *graphics = graphics::Graphics::init();
+                        *graphics = graphics::Graphics::init(|| None);
                         if let Some(g) = graphics.as_ref() {
                             ui.image_logos = g.available().clone();
                         }
@@ -262,6 +283,21 @@ fn ui_loop(
     }
 }
 
+/// Plain keys typed while the graphics query was answered: text, Enter and
+/// Backspace. Anything else is dropped.
+fn keys_from_bytes(bytes: &[u8]) -> Vec<KeyEvent> {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' => Some(KeyCode::Enter),
+            '\x7f' | '\x08' => Some(KeyCode::Backspace),
+            c if !c.is_control() && c != char::REPLACEMENT_CHARACTER => Some(KeyCode::Char(c)),
+            _ => None,
+        })
+        .map(|code| KeyEvent::new(code, KeyModifiers::NONE))
+        .collect()
+}
+
 /// Lazily drops state entries for panes that no longer exist.
 fn prune_state(snapshot: &serde_json::Value) {
     let Some(panes) = snapshot.get("panes").and_then(|p| p.as_array()) else {
@@ -280,4 +316,24 @@ fn prune_state(snapshot: &serde_json::Value) {
         return;
     }
     let _ = state::update(&dir, |s| state::prune(s, &live));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_bytes_become_keys() {
+        let keys = keys_from_bytes(b"ab\x7f\r\x01");
+        let codes: Vec<KeyCode> = keys.iter().map(|k| k.code).collect();
+        assert_eq!(
+            codes,
+            [
+                KeyCode::Char('a'),
+                KeyCode::Char('b'),
+                KeyCode::Backspace,
+                KeyCode::Enter
+            ]
+        );
+    }
 }
