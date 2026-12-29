@@ -81,6 +81,7 @@ These constraints were verified against the herdr 0.9.1 source and are not obvio
 - A herdr popup has no pane id, so `pane.graphics.set` cannot target it. Instead, `ui` writes Kitty APC sequences to its own stdout. herdr's per-terminal ghostty-vt parses them and re-renders them, clipped to the popup.
 - The cell pixel size comes from `pane.graphics.info` on the tiled pane under the popup, i.e. `focused_pane_id` in `HERDR_PLUGIN_CONTEXT_JSON`.
 - The pty's TIOCGWINSZ pixel size is 0 until herdr's first resize, so `Graphics::init` is retried on `Event::Resize`.
+- herdr 0.9.5 has no `pane.graphics.info` (`unknown_method`). When neither source gives a cell size, `ui` asks the terminal before the event loop: Kitty `a=q`, `CSI 16 t`, then DA1, read byte by byte up to the DA1 answer (`graphics::query`). An `OK` turns graphics on, at the reported cell size or `NOMINAL_CELL`; placements are sized in cells, so the terminal scales the strips. Plain keys typed meanwhile are replayed; the query never runs once crossterm owns the input.
 - Tree rows put logos at up to three indents, so `LogoSlot` carries an `x`. Visible logos are composited into one image per distinct `x`, with id `IMAGE_ID + x`. The images are deleted and re-transmitted only when the visible `LogoSlot`s change. `BLINK_NO_GRAPHICS=1` forces the fallback glyphs.
 - Logo PNGs are not committed (trademarks). They come from a pinned LobeHub release via `scripts/fetch-logos.sh`, which also runs as a manifest build step and never fails the build.
 

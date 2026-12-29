@@ -274,6 +274,7 @@ version = "0.1.1"
 dependencies = [
  "base64",
  "crossterm",
+ "libc",
  "nucleo-matcher",
  "png",
  "ratatui",
